@@ -149,7 +149,15 @@ unpack() {
 	local name=$1 url=$2 want=$3
 	local file=$work/downloads/${url##*/}
 	if [ ! -f "$file" ] || [ "$(sha256 "$file")" != "$want" ]; then
-		curl -fsSL --retry 3 -o "$(native "$file.part")" "$url"
+		# Again on any failure, as --retry doesn't count a reset HTTP/2 stream
+		# (curl's exit 92, which download.osgeo.org gives now and then), and
+		# --retry-all-errors is newer than manylinux's curl
+		local try
+		for try in 1 2 3 4 5; do
+			curl -fsSL --retry 3 -o "$(native "$file.part")" "$url" && break
+			[ "$try" != 5 ] || { echo "couldn't download $url" >&2; exit 1; }
+			sleep $((try * 5))
+		done
 		mv "$file.part" "$file"
 	fi
 	local got
