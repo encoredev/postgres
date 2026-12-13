@@ -696,10 +696,10 @@ CreateDatabaseUsingFileCopy(Oid src_dboid, Oid dst_dboid, Oid src_tsid,
  * Create a new database using the SNAPSHOT strategy.
  *
  * In a cluster that uses the page store, the new database shares the
- * template's files: see PageStoreSnapshotDatabase().  That costs a link per
- * file, whatever the template's size, and needs neither the checkpoints of
- * FILE_COPY nor the WAL of WAL_LOG.  The template's relations, and the new
- * database, must be in pg_default.
+ * template's files: see PageStoreSnapshotDatabase().  A frozen template
+ * normally needs just one marker, without the checkpoints of FILE_COPY or
+ * the WAL of WAL_LOG.  The template's relations, and the new database, must
+ * be in pg_default.
  */
 static void
 CreateDatabaseUsingSnapshot(Oid src_dboid, Oid dst_dboid, Oid src_tsid,
