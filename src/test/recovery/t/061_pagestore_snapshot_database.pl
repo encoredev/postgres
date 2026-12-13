@@ -220,6 +220,63 @@ is(contents('c4'), $tmpl, 'its template after replay');
 create_with_oid('c6', 'c4', $c5_oid);
 is(contents('c6'), $tmpl, 'copy made with a freed OID');
 
+# A fully frozen template needs just one marker per clone.  A short-lived
+# clone leaves nothing per relation, even after writing and dropping tables.
+$node->safe_psql('postgres', 'CREATE DATABASE frozen_src');
+$node->safe_psql(
+	'frozen_src', q{
+	CREATE TABLE t (i int PRIMARY KEY);
+	INSERT INTO t SELECT generate_series(1, 10000);
+	CREATE TABLE extra AS SELECT 1 AS i;
+	CREATE UNLOGGED TABLE u AS SELECT 1 AS i;
+});
+$node->safe_psql('postgres', "SELECT pg_pagestore_freeze('frozen_src')");
+my $src = dboid('frozen_src');
+my $dir = $node->data_dir . '/pg_pagestore';
+my $gen = (layers())[-1];
+create('short_lived', 'frozen_src');
+my $short = dboid('short_lived');
+ok(-f "$dir/$gen/snapshot_${short}_$src", 'frozen template has a marker');
+@left = glob("$dir/*/1663_${short}_*");
+is(scalar(@left), 0, 'no links for inherited files');
+$node->safe_psql('short_lived', 'DELETE FROM t; DROP TABLE extra');
+$node->safe_psql('postgres', 'DROP DATABASE short_lived');
+ok(!-e "$dir/$gen/snapshot_${short}_$src", 'drop removes marker');
+@left = glob("$dir/*/1663_${short}_*");
+is(scalar(@left), 0, 'drop leaves no files or tombstones');
+
+create('child', 'frozen_src');
+create('sibling', 'frozen_src');
+my $child = dboid('child');
+my $marker = "$dir/$gen/snapshot_${child}_$src";
+is($node->safe_psql('postgres', "SELECT pg_database_size('child') = pg_database_size('frozen_src')"),
+	't', 'database size includes inherited forks');
+$node->safe_psql('child', 'DELETE FROM t WHERE i <= 5; DROP TABLE extra');
+$node->safe_psql('frozen_src', 'TRUNCATE t');
+is($node->safe_psql('sibling', 'SELECT count(*) FROM t'),
+	'10000', 'sibling sees neither change');
+$node->safe_psql('postgres', "SELECT pg_pagestore_freeze('child')");
+ok(-f $marker, 'another freeze keeps the marker');
+create('grandchild', 'child');
+my $grandchild = dboid('grandchild');
+ok(!-e $marker, 'using a clone as a template gives it independent names');
+$gen = (layers())[-1];
+$marker = "$dir/$gen/snapshot_${grandchild}_$child";
+ok(-f $marker, 'a frozen fixture also clones with one marker');
+is($node->safe_psql('grandchild', 'SELECT count(*) FROM t'),
+	'9995', 'copy of a clone inherits its private writes');
+$node->safe_psql('postgres', 'DROP DATABASE frozen_src');
+$node->safe_psql('postgres', "SELECT pg_pagestore_freeze('sibling')");
+$node->safe_psql('postgres', 'SELECT * FROM pg_pagestore_reclaim()');
+$node->stop('immediate');
+$node->start;
+is($node->safe_psql('child', 'SELECT count(*) FROM t'),
+	'9995', 'clone survives source drop, reclaim and crash');
+is($node->safe_psql('child', "SELECT to_regclass('extra') IS NULL"),
+	't', 'private drop still hides the inherited table');
+is($node->safe_psql('sibling', 'SELECT count(*) FROM u'),
+	'0', 'crash resets inherited unlogged relations');
+
 # A branch has the copies
 my $branch = PostgreSQL::Test::Cluster->new('branch');
 $node->safe_psql('postgres', "SELECT pg_branch('" . $branch->data_dir . "')");
@@ -227,7 +284,20 @@ $branch->append_conf('postgresql.conf', 'port = ' . $branch->port);
 $branch->start;
 is($branch->safe_psql('c4', 'SELECT count(*) FROM t'),
 	$node->safe_psql('c4', 'SELECT count(*) FROM t'), 'branch has the copies');
+is($branch->safe_psql('sibling', 'SELECT count(*) FROM t'),
+	'10000', 'branch inherits markers and their source files');
 $branch->stop;
+
+$node->safe_psql('postgres', 'SELECT * FROM pg_pagestore_merge(1)');
+ok(!-e $marker, 'merge retires the marker');
+$node->safe_psql('postgres', 'SELECT * FROM pg_pagestore_reclaim()');
+$node->stop('immediate');
+$node->start;
+is($node->safe_psql('grandchild', 'SELECT count(*) FROM t'),
+	'9995', 'fixture writes survive merging and restart');
+is($node->safe_psql('sibling', 'SELECT count(*) FROM t'),
+	'10000', 'inherited data survives merging and restart');
+check_indexes('child', 'merged clone');
 
 # What the strategy can't do
 my $ts = PostgreSQL::Test::Utils::tempdir_short();

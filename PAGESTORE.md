@@ -96,8 +96,9 @@ As with every `CREATE DATABASE`, nobody else may be connected to the template.
 Writes to the clone or to the template afterwards go to files of their own;
 neither sees the other's.
 
-Clone times measured on a release build (macOS, APFS), including about 11 ms
-of round trip, median of 9:
+Earlier measurements with the per-file hard link implementation, before
+the frozen-template fast path (release build on macOS, APFS, including
+about 11 ms of round trip, median of 9):
 
 | Template | `SNAPSHOT` | `FILE_COPY` | `WAL_LOG` |
 |---|---|---|---|
@@ -109,8 +110,9 @@ of round trip, median of 9:
 store was last frozen (see [Freezing](#freezing)). What the template wrote
 since is copied into the clone, up to 16 MB; beyond that, or when the page
 store's tables have no room for it, the clone freezes first. Freezing a
-template once it's ready makes every clone of it a matter of links only, and
-clones then take no room in the page store's tables until they're written to:
+template once it's ready lets each clone read the template's frozen files
+through one snapshot marker. Dropping a short-lived clone removes the
+marker and its own writes without touching the inherited files:
 
 ```sql
 ALTER DATABASE app_template ALLOW_CONNECTIONS false;
@@ -275,11 +277,24 @@ target, copies the files outside the page store, and copies the WAL from the
 checkpoint up to the freeze, so that the branch's crash recovery makes up for
 whatever the frozen files caught half-written.
 
-**Cloning a database** links each of the template's files in the frozen
-layers under the new database's name. The links are durable before the WAL
-record of the creation is written, so replaying it after a crash, or in a
-branch, finds them there and does nothing; a standby, which has no such
-files, copies the template instead.
+**Cloning a database** from a frozen template writes a
+`snapshot_<clone OID>_<template OID>` marker in the writable layer. Below
+that layer the clone reads files under the template's OID. In that layer
+and above it reads its own files. This boundary survives later freezes,
+changes to the template and even dropping the template. Reclaim skips
+both databases while a frozen marker depends on their history. Before
+merging layers or using a clone as a template, the page store gives the
+clone its own hard links to the inherited files and removes the marker.
+Markers in the writable layer can stay through merges.
+
+Up to 256 markers may be live at once. Further clones, and clones with
+unfrozen changes to copy, use per-file hard links right away. Both markers
+and links are durable before the WAL record of the creation is written.
+Replay after a crash or in a branch finds them and does nothing. A standby
+without the files copies the template instead.
+
+Older builds cannot read snapshot markers. Do not downgrade a cluster
+while it has markers in any layer.
 
 **Sharing and space.** Files are shared by hard link. Reclaiming punches holes
 only in files no other name links to, so a block one database or branch no

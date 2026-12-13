@@ -82,6 +82,7 @@
 #include "pgstat.h"
 #include "port/pg_crc32c.h"
 #include "port/pg_iovec.h"
+#include "port/pg_lfind.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/bgwriter.h"
 #include "postmaster/interrupt.h"
@@ -183,6 +184,22 @@ typedef struct PsMapHeader
 	pg_crc32c	crc;			/* of the header up to here, then the bits */
 } PsMapHeader;
 
+/*
+ * A database cloned from a frozen template reads the template's frozen
+ * files directly.  A marker in the layer writable at creation divides
+ * the stack: the clone uses its own files in that layer and above, and
+ * the source's in all layers below.  The source can change or go away.
+ * Fall back to linking for further copies when the table is full.
+ */
+#define PS_MAX_SNAPSHOTS 256
+
+typedef struct PsSnapshot
+{
+	Oid			dbid;
+	Oid			source;
+	uint32		gen;			/* first layer private to the clone */
+} PsSnapshot;
+
 typedef struct PsShared
 {
 	bool		enabled;
@@ -201,6 +218,10 @@ typedef struct PsShared
 	 * while holding all partition locks, like the stack.
 	 */
 	uint32		index_version;
+
+	/* Changed under the branch lock and all partition locks. */
+	int			nsnapshots;
+	PsSnapshot	snapshots[PS_MAX_SNAPSHOTS];
 
 	/*
 	 * The generation of the next layer to make.  A generation is never reused
@@ -270,6 +291,7 @@ typedef struct PsOpenFile
 {
 	uint32		gen;
 	File		vfd;
+	Oid			dbid;
 } PsOpenFile;
 
 static MemoryContext PsCxt = NULL;
@@ -336,6 +358,42 @@ static void
 ps_layer_path(char *path, uint32 gen)
 {
 	snprintf(path, MAXPGPATH, "%s/%u", PAGESTORE_DIR, gen);
+}
+
+/* Caller holds a partition lock or the branch lock.  No chains. */
+static const PsSnapshot *
+ps_snapshot(Oid dbid)
+{
+	for (int i = 0; i < PsCtl->nsnapshots; i++)
+		if (PsCtl->snapshots[i].dbid == dbid)
+			return &PsCtl->snapshots[i];
+	return NULL;
+}
+
+/* Generations are not ordered numerically: a merge gets a fresh number. */
+static Oid
+ps_snapshot_source(Oid dbid, uint32 gen)
+{
+	const PsSnapshot *snap = ps_snapshot(dbid);
+
+	if (snap)
+	{
+		for (int i = PsCtl->nlayers - 1; i >= 0; i--)
+		{
+			if (PsCtl->layers[i] == gen)
+				break;
+			if (PsCtl->layers[i] == snap->gen)
+				return snap->source;
+		}
+	}
+	return dbid;
+}
+
+static void
+ps_snapshot_path(char *path, uint32 gen, Oid dbid, Oid source)
+{
+	snprintf(path, MAXPGPATH, "%s/%u/snapshot_%u_%u", PAGESTORE_DIR, gen,
+			 dbid, source);
 }
 
 /*
@@ -472,6 +530,7 @@ PageStoreShmemRequest(void *arg)
 
 static void ps_read_stack(uint32 *layers, int *nlayers);
 static void ps_remove_orphan_layers(void);
+static void ps_load_snapshots(void);
 static void ps_load_top_layer(void);
 
 static void
@@ -497,6 +556,7 @@ PageStoreShmemInit(void *arg)
 	PsCtl->enabled = true;
 	ps_read_stack(PsCtl->layers, &PsCtl->nlayers);
 	ps_remove_orphan_layers();
+	ps_load_snapshots();
 	ps_load_top_layer();
 }
 
@@ -1239,6 +1299,44 @@ ps_top_snapshot_bits(const PsTopFork *top, uint32 hash, BlockNumber base)
 	return bits;
 }
 
+/* A snapshot's marker stays in the same layer when that layer freezes. */
+static void
+ps_load_snapshots(void)
+{
+	for (int i = 0; i < PsCtl->nlayers; i++)
+	{
+		uint32		gen = PsCtl->layers[i];
+		char		dir[MAXPGPATH];
+		DIR		   *dirdesc;
+		struct dirent *de;
+
+		ps_layer_path(dir, gen);
+		dirdesc = AllocateDir(dir);
+		while ((de = ReadDir(dirdesc, dir)) != NULL)
+		{
+			Oid			dbid;
+			Oid			source;
+			int			end = 0;
+
+			if (strncmp(de->d_name, "snapshot_", 9) != 0)
+				continue;
+			if (sscanf(de->d_name, "snapshot_%u_%u%n", &dbid, &source, &end) != 2 ||
+				de->d_name[end] != '\0' || !OidIsValid(dbid) ||
+				!OidIsValid(source) || dbid == source ||
+				PsCtl->nsnapshots == PS_MAX_SNAPSHOTS ||
+				ps_snapshot(dbid) != NULL)
+				ereport(FATAL,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("invalid page store snapshot \"%s\"", de->d_name)));
+			PsCtl->snapshots[PsCtl->nsnapshots++] = (PsSnapshot)
+			{
+				dbid, source, gen
+			};
+		}
+		FreeDir(dirdesc);
+	}
+}
+
 /*
  * Load the top layer's files into shared memory, repairing what a crash can
  * leave half done.  Runs in the postmaster, or a standalone backend, while
@@ -1513,6 +1611,16 @@ ps_frozen_bit(const PsFrozenFork *f, BlockNumber blkno)
  * stack; top is the fork's top layer entry, or NULL.
  */
 
+/* The top layer always uses the database's own OID. */
+static PsFrozenFork *
+ps_inherited_fork(uint32 gen, const PsForkKey *key)
+{
+	PsForkKey	physical = *key;
+
+	physical.rlocator.dbOid = ps_snapshot_source(key->rlocator.dbOid, gen);
+	return ps_frozen_lookup(gen, &physical);
+}
+
 /*
  * Return the generation of the layer whose data file holds the fork's size,
  * or 0 if the fork doesn't exist.  If that's a frozen layer, *frozen is set
@@ -1527,7 +1635,7 @@ ps_resolve_fork(const PsForkKey *key, PsTopFork *top, PsFrozenFork **frozen)
 
 	for (int i = ps_local_nlayers - 2; i >= 0; i--)
 	{
-		PsFrozenFork *f = ps_frozen_lookup(ps_local_layers[i], key);
+		PsFrozenFork *f = ps_inherited_fork(ps_local_layers[i], key);
 
 		if (f == NULL)
 			continue;
@@ -1554,7 +1662,7 @@ ps_resolve_block(const PsForkKey *key, uint32 hash, PsTopFork *top,
 
 	for (int i = ps_local_nlayers - 2; i >= 0; i--)
 	{
-		PsFrozenFork *f = ps_frozen_lookup(ps_local_layers[i], key);
+		PsFrozenFork *f = ps_inherited_fork(ps_local_layers[i], key);
 
 		if (f == NULL)
 			continue;
@@ -1626,14 +1734,32 @@ ps_open_file(SMgrRelation reln, ForkNumber forknum, uint32 gen, bool create)
 	char		path[MAXPGPATH];
 	PsForkKey	key;
 	File		vfd;
-
-	for (int i = 0; i < nfiles; i++)
-	{
-		if (files[i].gen == gen)
-			return files[i].vfd;
-	}
+	LWLock	   *lock = NULL;
 
 	ps_key_init(&key, reln->smgr_rlocator.locator, forknum);
+
+	/*
+	 * A merge may have given the clone its own name since resolution. Keep
+	 * that name stable through open and don't reuse a VFD referring to a
+	 * former source: it may need to reopen by name after eviction.
+	 */
+	if (gen != PS_TOPGEN())
+	{
+		Assert(!create);
+		lock = ps_partition_lock(ps_fork_hash(&key));
+		LWLockAcquire(lock, LW_SHARED);
+		key.rlocator.dbOid = ps_snapshot_source(key.rlocator.dbOid, gen);
+	}
+	for (int i = 0; i < nfiles; i++)
+	{
+		if (files[i].gen == gen && files[i].dbid == key.rlocator.dbOid)
+		{
+			if (lock)
+				LWLockRelease(lock);
+			return files[i].vfd;
+		}
+	}
+
 	ps_data_path(path, gen, &key);
 	vfd = PathNameOpenFile(path, ps_open_flags() | (create ? O_CREAT | O_TRUNC : 0));
 	if (vfd < 0)
@@ -1645,6 +1771,9 @@ ps_open_file(SMgrRelation reln, ForkNumber forknum, uint32 gen, bool create)
 		files = MemoryContextAlloc(PsCxt, sizeof(PsOpenFile));
 	else
 		files = repalloc(files, sizeof(PsOpenFile) * (nfiles + 1));
+	if (lock)
+		LWLockRelease(lock);
+	files[nfiles].dbid = key.rlocator.dbOid;
 	files[nfiles].gen = gen;
 	files[nfiles].vfd = vfd;
 	reln->ps_files[forknum] = files;
@@ -1878,7 +2007,7 @@ ps_unlink_fork(RelFileLocator rlocator, ForkNumber forknum, bool isRedo)
 	top = ps_top_lookup(&key, hash);
 	in_lower = ps_resolve_fork(&key, NULL, &lower) != 0;
 
-	if (top && top->kind == PS_FORK_DROPPED)
+	if (top && top->kind == PS_FORK_DROPPED && (!isRedo || in_lower))
 	{
 		/* already dropped */
 	}
@@ -2893,6 +3022,8 @@ ps_list_forks(bool all_dbs, Oid dbid, int *nforks)
 	PsFrozenFork *f;
 	PsForkKey  *key;
 	PsForkKey  *result;
+	PsSnapshot	snapshots[PS_MAX_SNAPSHOTS];
+	int			nsnapshots = 0;
 	int			n = 0;
 
 	ctl.keysize = sizeof(PsForkKey);
@@ -2911,6 +3042,10 @@ ps_list_forks(bool all_dbs, Oid dbid, int *nforks)
 	}
 	for (int i = 0; i < ps_local_nlayers - 1; i++)
 		ps_index_layer(ps_local_layers[i]);
+	/* Include inherited forks for COPY, database size and crash recovery. */
+	for (int i = 0; i < PsCtl->nsnapshots; i++)
+		if (all_dbs || PsCtl->snapshots[i].dbid == dbid)
+			snapshots[nsnapshots++] = PsCtl->snapshots[i];
 	ps_release_all_partitions();
 
 	if (ps_frozen)
@@ -2920,6 +3055,16 @@ ps_list_forks(bool all_dbs, Oid dbid, int *nforks)
 		{
 			if (all_dbs || f->key.fork.rlocator.dbOid == dbid)
 				hash_search(forks, &f->key.fork, HASH_ENTER, NULL);
+			for (int i = 0; i < nsnapshots; i++)
+			{
+				if (f->key.fork.rlocator.dbOid == snapshots[i].source)
+				{
+					PsForkKey	copy = f->key.fork;
+
+					copy.rlocator.dbOid = snapshots[i].dbid;
+					hash_search(forks, &copy, HASH_ENTER, NULL);
+				}
+			}
 		}
 	}
 
@@ -2934,6 +3079,33 @@ ps_list_forks(bool all_dbs, Oid dbid, int *nforks)
 }
 
 /*
+ * Forget a snapshot after linking its files or invalidating the database.
+ * The branch lock serializes this with creation and freezing.  No other
+ * backend can be using a database being dropped.
+ */
+static void
+ps_detach_snapshot(int i, bool linked)
+{
+	PsSnapshot	snap = PsCtl->snapshots[i];
+	char		path[MAXPGPATH];
+	uint32		gen = snap.gen;
+
+	ps_snapshot_path(path, gen, snap.dbid, snap.source);
+	if (unlink(path) < 0 && errno != ENOENT)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not remove file \"%s\": %m", path)));
+	ps_acquire_all_partitions(LW_EXCLUSIVE);
+	PsCtl->snapshots[i] = PsCtl->snapshots[--PsCtl->nsnapshots];
+	/* Frozen layers may now have new links, even after an interrupted merge. */
+	if (linked || gen != PsCtl->layers[PsCtl->nlayers - 1])
+		PsCtl->index_version++;
+	ps_release_all_partitions();
+	ps_layer_path(path, gen);
+	fsync_fname(path, true);
+}
+
+/*
  * Remove all of a database's relations, for DROP DATABASE.  Its buffers are
  * gone, its sync requests forgotten and its files closed already.
  */
@@ -2945,6 +3117,18 @@ PageStoreDropDatabase(Oid dbid)
 
 	if (!PageStoreEnabled())
 		return;
+
+	/* Remove the mapping first: only private writes need unlinking. */
+	LWLockAcquire(&PsCtl->branch_lock, LW_EXCLUSIVE);
+	for (int i = 0; i < PsCtl->nsnapshots; i++)
+	{
+		if (PsCtl->snapshots[i].dbid == dbid)
+		{
+			ps_detach_snapshot(i, false);
+			break;
+		}
+	}
+	LWLockRelease(&PsCtl->branch_lock);
 
 	forks = ps_list_forks(false, dbid, &nforks);
 	for (int i = 0; i < nforks; i++)
@@ -3150,7 +3334,7 @@ PageStoreRelFileNumberInUse(RelFileLocator rlocator)
 		ps_sync_stack();
 		in_use = ps_top_lookup(&key, hash) != NULL;
 		for (int i = ps_local_nlayers - 2; i >= 0 && !in_use; i--)
-			in_use = ps_frozen_lookup(ps_local_layers[i], &key) != NULL;
+			in_use = ps_inherited_fork(ps_local_layers[i], &key) != NULL;
 		LWLockRelease(lock);
 	}
 	return in_use;
@@ -3169,6 +3353,15 @@ PageStoreDatabaseInUse(Oid dbid)
 
 	if (!PageStoreEnabled())
 		return false;
+
+	/* A marker alone is enough for redo to recognize a completed clone. */
+	LWLockAcquire(&PsCtl->partition_locks[0].lock, LW_SHARED);
+	if (ps_snapshot(dbid))
+	{
+		LWLockRelease(&PsCtl->partition_locks[0].lock);
+		return true;
+	}
+	LWLockRelease(&PsCtl->partition_locks[0].lock);
 
 	forks = ps_list_forks(false, dbid, &nforks);
 	pfree(forks);
@@ -3209,6 +3402,7 @@ PageStoreFreeze(uint32 *layers, XLogRecPtr *insert_end)
 	uint32		newtop;
 	uint32		newlayers[PAGESTORE_MAX_LAYERS];
 	int			nfrozen;
+	bool		has_snapshot = false;
 	char		dir[MAXPGPATH];
 
 	if (!PageStoreEnabled())
@@ -3226,7 +3420,12 @@ PageStoreFreeze(uint32 *layers, XLogRecPtr *insert_end)
 
 	*insert_end = GetXLogInsertEndRecPtr();
 
-	if (hash_get_num_entries(PsTopForks) == 0)
+	/* A branch needs the markers even if no relation has been written. */
+	for (int i = 0; i < PsCtl->nsnapshots; i++)
+		if (PsCtl->snapshots[i].gen == oldtop)
+			has_snapshot = true;
+
+	if (!has_snapshot && hash_get_num_entries(PsTopForks) == 0)
 	{
 		nfrozen = PsCtl->nlayers - 1;
 		memcpy(layers, PsCtl->layers, sizeof(uint32) * nfrozen);
@@ -3360,8 +3559,9 @@ PageStoreGetBranchKeepLSN(void)
 /*
  * Databases sharing a template's files
  *
- * CREATE DATABASE ... STRATEGY SNAPSHOT gives each of the template's files in
- * a frozen layer a second name, the new database's, in the same layer.
+ * CREATE DATABASE ... STRATEGY SNAPSHOT normally stores one marker naming
+ * a frozen template (see PsSnapshot).  Otherwise it gives each frozen file
+ * a second name, the new database's, in the same layer.
  * Frozen files never change, so neither database sees what the other writes
  * from then on: that goes to its own files in the top layer.  Reclaiming
  * leaves the blocks of a file with more than one name alone, so a block one
@@ -3396,6 +3596,7 @@ typedef struct PsSnapshotState
 	PsSnapshotLink *links;		/* made so far, to take back on error */
 	int			nlinks;
 	int			maxlinks;
+	bool		resuming;		/* retrying a possibly interrupted merge */
 	bool		holding_flag;	/* holds reclaim_running */
 	bool		waiting;		/* counted in clones_waiting */
 } PsSnapshotState;
@@ -3506,6 +3707,9 @@ ps_snapshot_layer(uint32 gen, Oid src_dbid, Oid dst_dbid,
 			ps_name_path(to, gen, &dst, name->is_map);
 			if (link(from, to) < 0)
 			{
+				/* A crash can leave links made before removing the marker. */
+				if (errno == EEXIST && state->resuming)
+					continue;
 				/* the leftover of a dropped fork, unlinked by a checkpoint */
 				if (errno == ENOENT)
 					continue;
@@ -3515,6 +3719,9 @@ ps_snapshot_layer(uint32 gen, Oid src_dbid, Oid dst_dbid,
 								from, to)));
 			}
 
+			/* A merge retries from the marker instead of undoing links. */
+			if (state->resuming)
+				continue;
 			if (state->nlinks == state->maxlinks)
 			{
 				state->maxlinks = Max(256, state->maxlinks * 2);
@@ -3531,8 +3738,25 @@ ps_snapshot_layer(uint32 gen, Oid src_dbid, Oid dst_dbid,
 	if (names)
 		pfree(names);
 
-	if (state->nlinks > first)
+	if (state->nlinks > first || state->resuming)
 		fsync_fname(dir, true);
+}
+
+/*
+ * Give a snapshot independent names before merging away the boundary or
+ * using the snapshot itself as a template.  Hold both the branch lock and
+ * reclaim_running.  A retry after a crash can complete a partial set of
+ * links because the marker goes last.
+ */
+static void
+ps_materialize_snapshot(int i)
+{
+	PsSnapshot	snap = PsCtl->snapshots[i];
+	PsSnapshotState state = {.resuming = true};
+
+	for (int j = 0; j < PsCtl->nlayers && PsCtl->layers[j] != snap.gen; j++)
+		ps_snapshot_layer(PsCtl->layers[j], snap.source, snap.dbid, &state);
+	ps_detach_snapshot(i, true);
 }
 
 /*
@@ -3631,6 +3855,75 @@ ps_snapshot_copy_fork(const PsForkKey *src_key, Oid dst_dbid)
 }
 
 /*
+ * A frozen template needs just one durable directory entry.  It references
+ * only the frozen stack, so changes to either database in the top layer
+ * cannot affect the other.  Neither merging nor reclaiming changes the
+ * visible contents of that stack.  No frozen directory changes here, so
+ * other backends keep their indexes and a merge needn't wait for us.
+ */
+static void
+ps_record_snapshot(Oid src_dbid, Oid dst_dbid)
+{
+	char		path[MAXPGPATH];
+	uint32		gen;
+	int			fd;
+
+	gen = PsCtl->layers[PsCtl->nlayers - 1];
+	ps_snapshot_path(path, gen, dst_dbid, src_dbid);
+	fd = OpenTransientFile(path, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY);
+	if (fd < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not create file \"%s\": %m", path)));
+	if (CloseTransientFile(fd) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not close file \"%s\": %m", path)));
+
+	ps_acquire_all_partitions(LW_EXCLUSIVE);
+	PsCtl->snapshots[PsCtl->nsnapshots++] = (PsSnapshot)
+	{
+		dst_dbid, src_dbid, gen
+	};
+	ps_release_all_partitions();
+	fsync_fname(path, false);
+	ps_layer_path(path, gen);
+	fsync_fname(path, true);
+}
+
+/* The common case does not have to wait for reclaim_running. */
+static bool
+ps_try_snapshot(Oid src_dbid, Oid dst_dbid)
+{
+	HASH_SEQ_STATUS status;
+	PsTopFork  *top;
+
+	LWLockAcquire(&PsCtl->branch_lock, LW_EXCLUSIVE);
+	if (PsCtl->nsnapshots == PS_MAX_SNAPSHOTS || ps_snapshot(src_dbid))
+	{
+		LWLockRelease(&PsCtl->branch_lock);
+		return false;
+	}
+	ps_acquire_all_partitions(LW_SHARED);
+	hash_seq_init(&status, PsTopForks);
+	while ((top = hash_seq_search(&status)) != NULL)
+	{
+		if (top->key.rlocator.dbOid == src_dbid)
+		{
+			hash_seq_term(&status);
+			ps_release_all_partitions();
+			LWLockRelease(&PsCtl->branch_lock);
+			return false;
+		}
+	}
+	ps_release_all_partitions();
+
+	ps_record_snapshot(src_dbid, dst_dbid);
+	LWLockRelease(&PsCtl->branch_lock);
+	return true;
+}
+
+/*
  * Give a new database the relations of a template in pg_default, sharing
  * their files.  The caller makes sure that nothing writes to the template
  * meanwhile, and has written out its buffers.  Returns once the new names are
@@ -3653,6 +3946,9 @@ PageStoreSnapshotDatabase(Oid src_dbid, Oid dst_dbid)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("the cluster does not use the page store")));
+
+	if (ps_try_snapshot(src_dbid, dst_dbid))
+		return;
 
 	memset(&state, 0, sizeof(state));
 	PG_ENSURE_ERROR_CLEANUP(ps_snapshot_cleanup, PointerGetDatum(&state));
@@ -3677,6 +3973,19 @@ PageStoreSnapshotDatabase(Oid src_dbid, Oid dst_dbid)
 		 * new names, or none.
 		 */
 		LWLockAcquire(&PsCtl->branch_lock, LW_EXCLUSIVE);
+
+		/*
+		 * Avoid chains.  Do this once for a template that was itself a
+		 * snapshot, so subsequent clones of it can use the fast path.
+		 */
+		for (int i = 0; i < PsCtl->nsnapshots; i++)
+		{
+			if (PsCtl->snapshots[i].dbid == src_dbid)
+			{
+				ps_materialize_snapshot(i);
+				break;
+			}
+		}
 
 		/* The template's forks in the top layer */
 		src_top = palloc_array(PsForkKey, pagestore_max_forks);
@@ -3718,10 +4027,15 @@ PageStoreSnapshotDatabase(Oid src_dbid, Oid dst_dbid)
 			nsrc_top = 0;
 		}
 
-		for (int i = 0; i < nlayers; i++)
-			ps_snapshot_layer(layers[i], src_dbid, dst_dbid, &state);
-		if (state.nlinks > 0)
-			ps_bump_index_version();
+		if (nsrc_top == 0 && PsCtl->nsnapshots < PS_MAX_SNAPSHOTS)
+			ps_record_snapshot(src_dbid, dst_dbid);
+		else
+		{
+			for (int i = 0; i < nlayers; i++)
+				ps_snapshot_layer(layers[i], src_dbid, dst_dbid, &state);
+			if (state.nlinks > 0)
+				ps_bump_index_version();
+		}
 
 		/* Then the template's writes the frozen files lack */
 		for (int i = 0; i < nsrc_top; i++)
@@ -4149,6 +4463,8 @@ ps_reclaim(PageStoreReclaimResult *result, bool wait)
 	PsDeadFork *dead;
 	int			ndead = 0;
 	int			maxdead = 64;
+	Oid			pinned[PS_MAX_SNAPSHOTS * 2];
+	int			npinned = 0;
 	uint32		emptied[PAGESTORE_MAX_LAYERS];
 	int			nemptied = 0;
 	MemoryContext cxt;
@@ -4171,6 +4487,23 @@ ps_reclaim(PageStoreReclaimResult *result, bool wait)
 	ps_sync_stack();
 	nlayers = ps_local_nlayers - 1;
 	memcpy(layers, ps_local_layers, sizeof(uint32) * nlayers);
+
+	/*
+	 * Keep both sides of a frozen snapshot intact.  Later source writes
+	 * cannot hide data it inherits, and a private tombstone can hide a source
+	 * file with no lower file of the clone's own.  Snapshots made after this
+	 * point only need the visible contents of these layers.
+	 */
+	for (int i = 0; i < PsCtl->nsnapshots; i++)
+	{
+		PsSnapshot *snap = &PsCtl->snapshots[i];
+
+		if (snap->gen != PS_TOPGEN())
+		{
+			pinned[npinned++] = snap->source;
+			pinned[npinned++] = snap->dbid;
+		}
+	}
 	LWLockRelease(&PsCtl->partition_locks[0].lock);
 	LWLockRelease(&PsCtl->branch_lock);
 
@@ -4215,8 +4548,9 @@ ps_reclaim(PageStoreReclaimResult *result, bool wait)
 			break;
 		}
 
-		ps_reclaim_fork(layers, nlayers, key, &dead, &ndead, &maxdead, !wait,
-						result);
+		if (!pg_lfind32(key->rlocator.dbOid, pinned, npinned))
+			ps_reclaim_fork(layers, nlayers, key, &dead, &ndead, &maxdead, !wait,
+							result);
 	}
 
 	/*
@@ -5063,6 +5397,18 @@ ps_merge_once(int max_frozen, bool wait, PageStoreMergeResult *result,
 		LWLockAcquire(&PsCtl->branch_lock, LW_EXCLUSIVE);
 	else if (!LWLockConditionalAcquire(&PsCtl->branch_lock, LW_EXCLUSIVE))
 		return false;
+
+	/*
+	 * A snapshot in the writable layer inherits the whole frozen stack and
+	 * can keep doing so after the merge.  Older ones need their own names
+	 * before the boundary can be merged away.
+	 */
+	if (PsCtl->nlayers - 1 > max_frozen)
+	{
+		for (int i = PsCtl->nsnapshots - 1; i >= 0; i--)
+			if (PsCtl->snapshots[i].gen != PsCtl->layers[PsCtl->nlayers - 1])
+				ps_materialize_snapshot(i);
+	}
 	ps_acquire_all_partitions(LW_EXCLUSIVE);
 	ps_sync_stack();
 	nlayers = ps_local_nlayers - 1;
